@@ -1,5 +1,7 @@
 # WeChat Channels CLI
 
+Modified on 2026-12-12: cover upload follows the current cover cards, and description hashtags are checked as topic tags.
+
 Control WeChat Channels Assistant through Browser Agent Proxy and the Chrome extension. Requires a signed-in Chrome account, Python 3.9+, and the standard library. The default API is `http://127.0.0.1:12345`. Only CLI-created tabs are managed.
 
 ```bash
@@ -18,6 +20,8 @@ Commands: `post`, `upload` (retain editor), `draft`, `recent`, `status --state-f
 | `--title TEXT` / `--title-file PATH` | Mutually exclusive; 6–16 characters on one line. Commas become spaces; unsupported symbols are rejected. |
 | `--description TEXT` / `--description-file PATH` | Mutually exclusive; UTF-8, at most 2000 characters, preserving newlines. Aliases: `--caption` / `--caption-file`. |
 | `--account NAME` | Expected channel name; stop on mismatch. |
+| `--cover PATH` | Optional PNG/JPEG. After the video is ready, open each cover card, upload this file, confirm any crop, then confirm the cover dialog. |
+| `--topics TEXT` | Optional. Must be exactly the `#tags` already written in the description (comma or space separated, at most 10). The editor turns each into a topic tag; submission stops if any tag is missing. Omit this to check every `#tag` in the description. |
 | `--upload-timeout` / `--step-timeout` / `--poll-interval` | Positive finite seconds; defaults: 1800 / 90 / 1. |
 | `--state-dir` / `--state-file` | Job state; default directory: `~/.local/state/browser-agent/wechat-channels`. |
 | `--api-url` / `--base` | Override the proxy URL. |

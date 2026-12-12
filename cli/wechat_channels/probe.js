@@ -1,4 +1,5 @@
 (() => {
+  // Modified on 2026-12-12: topic tags and cover controls.
   // WeChat's Wujie microfrontend keeps a patched document in a same-origin
   // iframe and renders its elements in an open shadow root. Actions already
   // traverse that root; read from the frame document rather than outer body.
@@ -28,11 +29,14 @@
   const nextAnchor=all('.weui-desktop-pagination__nav a').find(e=>visible(e)&&['下一页','Next'].includes(clean(e.innerText)));
   const nextPage=nextNumber?{target:{selector:'.weui-desktop-pagination__num',text:String(page+1),exact:true},enabled:true}:
     nextAnchor?{target:{selector:'.weui-desktop-pagination__nav a',text:clean(nextAnchor.innerText),exact:true},enabled:!nextAnchor.classList.contains('weui-desktop-btn_disabled')}:null;
+  const topics=all('[data-type="topic"]').map(e=>clean(e.innerText)).filter(Boolean);
+  const coverBtns=all('.finder-tag-wrap.btn').filter(e=>visible(e)&&clean(e.innerText)==='更换封面');
+  const cover=coverBtns.length===1?{target:{selector:'.finder-tag-wrap.btn',text:'更换封面',exact:true},stable:true,enabled:!coverBtns[0].classList.contains('disabled')}:null;
   return {host:location.hostname,url:location.href,path:location.pathname,account,text,rows,page,total:Number.isFinite(total)?total:null,
     loggedIn:!!account,loginRequired:/\/login(?:\.html)?(?:[/?#]|$)/.test(location.href)||/扫码登录|重新登录|登录已过期/.test(document.body.innerText+' '+text),
     challenge:!!first(d,['iframe[src*="captcha"]','[class*="captcha_verify"]']),
     listReady:!!one('.post-list'),listEnd:rows.length>0&&Number.isFinite(total)&&rows.length>=total||/暂无视频|暂无内容|没有更多/.test(text),
-    title:title?.value,description:editor?.innerText?.replace(/\r\n/g,'\n').replace(/\n+$/,''),
+    title:title?.value,description:editor?.innerText?.replace(/\r\n/g,'\n').replace(/\n+$/,''),topics,
     validationErrors,editor:!!editor,uploaded:!!video&&video.readyState>=2&&(!!post?.enabled||validationErrors.length>0)&&!/上传中|正在上传/.test(text),
     progress:clean(one('.upload-progress')?.innerText),alerts,rejected:alerts.some(t=>/失败|错误|异常/.test(t)),
     dialogs,scheduleChecked:!!one('input[type="radio"][value="1"]')?.checked,scheduleValue:date?.value||null,
@@ -42,5 +46,5 @@
       schedule:target('label:has(input[type="radio"][value="1"])'),immediate:target('label:has(input[type="radio"][value="0"])'),
       date:target('input[placeholder="请选择发表时间"]'),time:target('input[placeholder="请选择时间"]'),
       nextMonth:target('.weui-desktop-picker__panel__hd .weui-desktop-btn__icon__right'),prevMonth:target('.weui-desktop-picker__panel__hd .weui-desktop-btn__icon__left'),
-      search:target('input[placeholder="搜索视频"]'),nextPage}};
+      search:target('input[placeholder="搜索视频"]'),nextPage,cover}};
 })()

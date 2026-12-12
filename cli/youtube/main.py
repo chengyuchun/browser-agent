@@ -1,5 +1,7 @@
 """Upload to YouTube Studio through Browser Agent Proxy (no YouTube API key).
 
+Modified on 2026-12-12: scheduled publishing, tags, and wizard thumbnails.
+
 Examples (from the repository root; from elsewhere use `python3 /path/to/cli/youtube`):
   python3 -m cli.youtube upload --video /path/video.mp4 --title 'Title' --mode draft
   python3 -m cli.youtube upload --video /path/video.mp4 --title-file title.txt --description-file body.txt --mode publish --audience not-made-for-kids --visibility public
@@ -127,7 +129,7 @@ class YouTubeWorkflow(PageWorkflow):
         def refuse_if_upload_unknown():
             if recovering and self.state.data.get('upload_intent') and not self.state.data.get('video_id'):
                 raise AutomationError('UPLOAD_OUTCOME_UNKNOWN', '原标签已丢失且没有视频 ID，无法确认上次是否创建视频。请先人工核验频道内容列表', exit_code=7)
-        self.ensure_tab(platform='youtube', required_actions={'upload_files', 'fill', 'click', 'snapshot', 'set_tab_policy'},
+        self.ensure_tab(platform='youtube', required_actions={'upload_files', 'fill', 'insert_text', 'click', 'snapshot', 'set_tab_policy'},
                         min_revision=7, owner_key='youtube_job_id', on_lost=refuse_if_upload_unknown)
         if not recovering or not self.state.data.get('upload_intent'):
             url = self.studio + ('/channel/' + self.config['channel_id'] if self.config.get('channel_id') else '/')
@@ -223,11 +225,21 @@ class YouTubeWorkflow(PageWorkflow):
                   'DRAFT_EDITOR_UNAVAILABLE', '无法重新打开原草稿编辑器')
 
     def open_upload(self):
-        self.phase('open_upload', '打开上传窗口')
+        """Open the regular upload dialog from the long-video list.
+
+        Duplicate-title checks finish on the Shorts tab. Opening the dialog
+        there leaves Studio sitting on Shorts, which looks like a Shorts
+        upload. Long episodes start from the videos list. YouTube still
+        classifies a Short from the file itself (vertical, up to 3 minutes),
+        not from which list is behind the dialog.
+        """
+        self.phase('open_upload', '从长视频列表打开上传窗口')
         probe = self.probe()
         if probe.get('wizard') and probe.get('fileInput'):
             return
-        if not probe.get('actions', {}).get('openUpload'):
+        if '/videos/upload' not in (probe.get('url') or ''):
+            self.navigate(self.content_url())
+        if not self.probe().get('actions', {}).get('openUpload'):
             self.click('create')
         self.click('openUpload')
         self.poll(lambda p: p.get('wizard') and p.get('fileInput'), self.config['step_timeout'],
@@ -263,7 +275,9 @@ class YouTubeWorkflow(PageWorkflow):
             if not verified or verified.get('invalid') or not same_text(verified['value'], value):
                 raise AutomationError('METADATA_VERIFICATION_FAILED', f'{key} 填写后核验失败')
         if self.config.get('thumbnail'):
-            self.set_thumbnail()
+            self.set_thumbnail(in_wizard=True)
+        if self.config.get('tags'):
+            self.set_tags()
         audience = self.config.get('audience')
         if audience:
             probe = self.poll(lambda p: p.get('audience', {}).get(AUDIENCES[audience]), self.config['step_timeout'],
@@ -275,13 +289,21 @@ class YouTubeWorkflow(PageWorkflow):
                       self.config['step_timeout'], 'AUDIENCE_VERIFICATION_FAILED', '受众设置未生效')
         self.state.save(metadata_verified=True)
 
-    def set_thumbnail(self):
+    def set_thumbnail(self, in_wizard=False):
         """Choose the custom thumbnail in the open details form (upload wizard or
         a video's edit page). Re-choosing the same image is harmless, so a resume
         only skips it when the page already shows a custom one."""
         path = Path(self.config['thumbnail'])
-        probe = self.poll(lambda p: p.get('thumbnail'), self.config['step_timeout'],
-                          'THUMBNAIL_UNAVAILABLE', '找不到缩略图上传控件')
+        try:
+            probe = self.poll(lambda p: p.get('thumbnail'), 15 if in_wizard else self.config['step_timeout'],
+                              'THUMBNAIL_UNAVAILABLE', '找不到缩略图上传控件')
+        except AutomationError as error:
+            if not in_wizard or error.code != 'THUMBNAIL_UNAVAILABLE':
+                raise
+            # Some upload wizards (e.g. a Short) may have no thumbnail control: keep going, the caller
+            # adds the cover from the edit page once the upload is safe (state thumbnail_skipped).
+            self.state.save(thumbnail_skipped=True)
+            return
         thumb = probe['thumbnail']
         if self.state.data.get('thumbnail_set') and thumb.get('custom'):
             return
@@ -294,8 +316,17 @@ class YouTubeWorkflow(PageWorkflow):
         entries = selected.get('files', [])
         if len(entries) != 1 or entries[0].get('size') != path.stat().st_size:
             raise AutomationError('FILE_SELECTION_MISMATCH', 'Chrome 选中的缩略图与请求不一致', exit_code=7)
-        self.poll(lambda p: (p.get('thumbnail') or {}).get('custom'), self.config['step_timeout'],
-                  'THUMBNAIL_UNVERIFIED', '选择缩略图后页面没有显示自定义缩略图（格式/尺寸被拒？）')
+        try:
+            self.poll(lambda p: (p.get('thumbnail') or {}).get('custom'), self.config['step_timeout'],
+                      'THUMBNAIL_UNVERIFIED', '选择缩略图后页面没有显示自定义缩略图（格式/尺寸被拒？）')
+        except AutomationError as error:
+            # 2026-12-09: in a Short's upload wizard Studio showed the chosen image (blob preview) but never set
+            # the uploader's `selected` flag, so the wizard can't prove it. Don't fail the schedule over it:
+            # mark it skipped and let the caller add + verify the cover from the edit page afterwards.
+            if not in_wizard or error.code != 'THUMBNAIL_UNVERIFIED':
+                raise
+            self.state.save(thumbnail_skipped=True)
+            return
         self.state.save(thumbnail_set=True)
 
     def edit_thumbnail(self, video_id):
@@ -378,6 +409,60 @@ class YouTubeWorkflow(PageWorkflow):
         self.state.save(phase='draft_saved', status='completed', evidence={'video_id': self.state.data['video_id'],
                         'draft_row': row, 'metadata_reopened_and_verified': True})
 
+    def set_tags(self):
+        """'Tags' field under 显示更多/Show more (#tags-container): type the missing tags comma-separated + Enter,
+        then verify every requested tag is a chip."""
+        self.phase('tags', '填写标签')
+        tags = self.config['tags']
+        chips_js = "[...document.querySelectorAll('#tags-container ytcp-chip')].map(c=>c.innerText.trim().toLowerCase())"
+        shown = "!!document.querySelector('#tags-container input#text-input')?.offsetParent"
+        if not self.client.evaluate(self.tab_id, shown):
+            self.mutate('show_more', 'click', target='ytcp-video-metadata-editor #toggle-button')
+        self.poll(lambda p: self.client.evaluate(self.tab_id, shown), self.config['step_timeout'], 'TAGS_UNAVAILABLE', '找不到标签输入框（显示更多）')
+        have = set(self.client.evaluate(self.tab_id, chips_js) or [])
+        missing = [t for t in tags if t.lower() not in have]
+        if missing:
+            # not 'fill': its clear step backspaces the last chip back into the input
+            self.mutate('focus_tags', 'click', target='#tags-container input#text-input')
+            self.mutate('type_tags', 'insert_text', target='#tags-container input#text-input', value=','.join(missing) + ',', position='caret')
+            self.mutate('commit_tags', 'press', target='#tags-container input#text-input', key='Enter')
+        self.poll(lambda p: all(t.lower() in set(self.client.evaluate(self.tab_id, chips_js) or []) for t in tags),
+                  self.config['step_timeout'], 'TAGS_UNVERIFIED', '标签填写后核验失败（超过 500 字符？）')
+        self.state.save(tags_set=True)
+
+    def set_schedule(self):
+        """Studio 'Schedule' panel: date + time in the BROWSER's local time zone (the time-zone picker is left alone),
+        so the requested instant is converted to that zone first. The video stays private until then, then goes public."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        when = datetime.fromisoformat(self.config['schedule_at'])
+        browser_tz = self.client.evaluate(self.tab_id, 'Intl.DateTimeFormat().resolvedOptions().timeZone') or 'UTC'
+        local = when.astimezone(ZoneInfo(browser_tz))
+        date_zh, date_en, hhmm = f'{local.year}年{local.month}月{local.day}日', local.strftime('%b %-d, %Y'), local.strftime('%H:%M')
+        self.phase('schedule', f"定时公开：{when.isoformat(timespec='minutes')}（浏览器时区 {browser_tz} {local:%Y-%m-%d %H:%M}）")
+        visible = "!!document.querySelector('ytcp-visibility-scheduler #datepicker-trigger')?.offsetParent"
+        if not self.client.evaluate(self.tab_id, visible):
+            self.mutate('expand_schedule', 'click', target='#second-container-expand-button')
+        self.poll(lambda p: self.client.evaluate(self.tab_id, visible), self.config['step_timeout'], 'SCHEDULE_UNAVAILABLE', '没有出现定时发布的日期/时间控件')
+        picker_open = "!!document.querySelector('ytcp-date-picker input')?.offsetParent"
+        if not self.client.evaluate(self.tab_id, picker_open):
+            self.mutate('open_datepicker', 'click', target='#datepicker-trigger')
+        self.poll(lambda p: self.client.evaluate(self.tab_id, picker_open), self.config['step_timeout'], 'SCHEDULE_UNAVAILABLE', '日期选择框没有弹出')
+        lang_zh = bool(self.client.evaluate(self.tab_id, "/年/.test(document.querySelector('ytcp-date-picker input')?.value||'')"))
+        date_text = date_zh if lang_zh else date_en
+        self.mutate('fill_date', 'fill', target='ytcp-date-picker input', value=date_text)
+        self.mutate('commit_date', 'press', target='ytcp-date-picker input', key='Enter')
+        self.mutate('fill_time', 'fill', target='ytcp-datetime-picker #textbox input', value=hhmm)
+        self.mutate('commit_time', 'press', target='ytcp-datetime-picker #textbox input', key='Enter')
+        read = "({date:document.querySelector('#datepicker-trigger')?.innerText.trim(),time:document.querySelector('ytcp-datetime-picker #textbox input')?.value})"
+        got = None
+        def ok(_):
+            nonlocal got
+            got = self.client.evaluate(self.tab_id, read) or {}
+            return got.get('date') == date_text and got.get('time') == hhmm
+        self.poll(ok, self.config['step_timeout'], 'SCHEDULE_MISMATCH', '定时日期/时间没有正确生效，停止提交', stable_for=1)
+        self.state.save(schedule_applied={'browser_tz': browser_tz, 'date': got.get('date'), 'time': got.get('time')})
+
     def publish(self):
         self.navigate_visibility()
         wait_checks = self.config.get('wait_checks', False)
@@ -394,11 +479,14 @@ class YouTubeWorkflow(PageWorkflow):
                         checks_complete_at_publish=bool(probe.get('checksComplete')),
                         readiness_evidence={'progress': probe.get('progress'), 'done': probe.get('actions', {}).get('done')})
         probe = self.probe()
-        radio = probe['privacy'][self.config['visibility']]
-        if not radio['selected']:
-            self.mutate('set_visibility', 'click', target=radio['target'])
-        self.poll(lambda p: (p.get('privacy', {}).get(self.config['visibility']) or {}).get('selected'),
-                  self.config['step_timeout'], 'VISIBILITY_VERIFICATION_FAILED', '可见性选择没有生效')
+        if self.config.get('schedule_at'):
+            self.set_schedule()
+        else:
+            radio = probe['privacy'][self.config['visibility']]
+            if not radio['selected']:
+                self.mutate('set_visibility', 'click', target=radio['target'])
+            self.poll(lambda p: (p.get('privacy', {}).get(self.config['visibility']) or {}).get('selected'),
+                      self.config['step_timeout'], 'VISIBILITY_VERIFICATION_FAILED', '可见性选择没有生效')
         probe = self.probe()
         if probe.get('checksIssue') or (wait_checks and probe.get('checksBusy')):
             raise AutomationError('CHECKS_REQUIRE_REVIEW', '检查未完成或有需要人工处理的限制，停止发布', exit_code=6)
@@ -414,7 +502,8 @@ class YouTubeWorkflow(PageWorkflow):
                           self.config['step_timeout'], 'PUBLISH_OUTCOME_UNKNOWN', '发布命令已发送，但没有核验到此视频的完成确认；请 resume 核对现有内容')
         confirmation = probe['confirmationText']
         self.load_content_row()
-        probe = self.poll(lambda p: (self.find_row(p) or {}).get('visibility') == self.config['visibility'] and
+        wanted_row = 'scheduled' if self.config.get('schedule_at') else self.config['visibility']
+        probe = self.poll(lambda p: (self.find_row(p) or {}).get('visibility') == wanted_row and
                           not (self.find_row(p) or {}).get('draft'), self.config['step_timeout'],
                           'PUBLISH_OUTCOME_UNKNOWN', '没有在内容列表中核验到请求的可见性；请人工检查或 resume')
         row = self.find_row(probe)
@@ -486,6 +575,7 @@ def parser_for_cli():
     desc.add_argument('--description-file', help='UTF-8 描述文件')
     upload.add_argument('--mode', choices=['draft', 'publish'], default='draft', help='draft 保存草稿（默认）；publish 立即提交所选可见性')
     upload.add_argument('--visibility', choices=['public', 'unlisted', 'private'], help='publish 模式默认 public；draft 不设置可见性')
+    upload.add_argument('--schedule-at', type=schedule_arg, help='定时公开（ISO 时间带时区，如 2026-12-09T15:00-05:00）；publish 模式，视频在此之前保持私享')
     upload.add_argument('--audience', choices=list(AUDIENCES), help='是否面向儿童；publish 模式必须显式指定')
     upload.add_argument('--channel-id', help='预期 UC... 频道 ID，防止上传到错误频道')
     upload.add_argument('--upload-timeout', type=float, default=1800, help='等待上传完成的秒数，默认 1800')
@@ -498,12 +588,14 @@ def parser_for_cli():
     thumb = upload.add_mutually_exclusive_group()
     thumb.add_argument('--thumbnail', help='自定义缩略图（jpg/png ≤2MB 原样上传，其他格式或过大时用 ffmpeg 转为 jpg）')
     thumb.add_argument('--thumbnail-at', type=float, help='从视频第 N 秒截一帧做缩略图（需要 ffmpeg）')
+    upload.add_argument('--tags', help='标签，英文逗号分隔（合计 ≤500 字符）')
     upload.add_argument('--allow-duplicate', action='store_true', help='明确允许对同一频道重复上传同内容；不会自动重试原任务')
     resume = sub.add_parser('resume', help='从状态文件恢复；已选择视频不会重新选择，未知发布只核验结果')
     add_common(resume)
     resume.add_argument('--mode', choices=['draft', 'publish'], help='可将已保存的草稿改为发布')
     resume.add_argument('--audience', choices=list(AUDIENCES), help='补充/更新受众选择')
     resume.add_argument('--visibility', choices=['public', 'unlisted', 'private'], help='恢复发布的目标可见性')
+    resume.add_argument('--schedule-at', type=schedule_arg, help='把草稿定时公开（ISO 时间带时区）')
     status = sub.add_parser('status', help='读取本地任务状态，不连接浏览器')
     add_common(status)
     thumbnail = sub.add_parser('thumbnail', help='更换已上传视频的缩略图：编辑页上传、保存并重新载入核验')
@@ -642,10 +734,33 @@ def prepare_upload(args):
     config = {name: getattr(args, name) for name in ['mode', 'audience', 'channel_id', 'upload_timeout',
               'processing_timeout', 'step_timeout', 'poll_interval', 'allow_duplicate', 'wait_checks']}
     config.update(title=title, description=description, visibility=args.visibility or 'public', state_dir=str(root),
-                  thumbnail=thumbnail)
+                  thumbnail=thumbnail, schedule_at=getattr(args, 'schedule_at', None),
+                  tags=parse_tags(getattr(args, 'tags', None)))
     return TaskState(state_path, {'schema_version': 1, 'platform': 'youtube', 'job_id': job_id,
                      'created_at': time.time(), 'phase': 'prepared', 'status': 'prepared', 'config': config,
                      'api_url': args.api_url or BASE, 'video': video})
+
+
+def parse_tags(value):
+    tags = [t.strip() for t in (value or '').split(',') if t.strip()]
+    if any(c in t for t in tags for c in '<>'):
+        raise AutomationError('INVALID_ARGUMENT', '标签不能含 < >', exit_code=2)
+    if len(','.join(tags)) > 500:
+        raise AutomationError('INVALID_ARGUMENT', '标签合计超过 500 字符', exit_code=2)
+    return tags
+
+
+def schedule_arg(value):
+    from datetime import datetime, timedelta, timezone
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('use ISO time with an offset, e.g. 2026-12-09T15:00-05:00')
+    if when.tzinfo is None:
+        raise argparse.ArgumentTypeError('the time needs a UTC offset / time zone')
+    if when < datetime.now(timezone.utc) + timedelta(minutes=30):
+        raise argparse.ArgumentTypeError('schedule must be at least 30 minutes in the future')
+    return when.isoformat(timespec='minutes')
 
 
 def main(argv=None):
@@ -680,7 +795,7 @@ def main(argv=None):
         recovering = args.command == 'resume'
         if recovering:
             config = state.data['config']
-            for key in ['mode', 'audience', 'visibility']:
+            for key in ['mode', 'audience', 'visibility', 'schedule_at']:
                 value = getattr(args, key, None)
                 if value is not None:
                     if state.data.get('publish_intent') and value != config.get(key):

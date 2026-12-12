@@ -1,3 +1,4 @@
+# Modified on 2026-12-12: cover and topic checks.
 from datetime import datetime,timedelta
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 from cli.common.automation import AutomationError,TaskState
 from cli.common.page_workflow import MemoryState
 from cli.common.scheduling import schedule_time,ZONE
-from cli.wechat_channels.main import parser_for_cli,prepare,WeChatWorkflow,short_title,resume_title
+from cli.wechat_channels.main import parser_for_cli,prepare,WeChatWorkflow,short_title,resume_title,topic_names
 from cli.publish_plan import load,next_slot,reconcile
 
 
@@ -117,6 +118,61 @@ class WeChatTests(unittest.TestCase):
         with patch('cli.publish_plan.invoke',return_value=({'success':True,'complete':False},0)):
             with self.assertRaises(AutomationError):reconcile(path,p,['douyin'])
         self.assertFalse(path.exists())
+
+    def test_topics_must_match_description_tags(self):
+        self.assertEqual(topic_names('正文\n\n#历史 #明朝'),['历史','明朝'])
+        args=parser_for_cli().parse_args(['post','--video',str(self.video),'--title','这是示例视频标题','--description','正文\n#历史 #明朝','--topics','历史,明朝','--state-dir',str(self.root)])
+        self.assertEqual(prepare(args).data['config']['topics'],['历史','明朝'])
+        plain=parser_for_cli().parse_args(['post','--video',str(self.video),'--title','这是示例视频标题','--description','正文','--topics','历史','--state-dir',str(self.root)])
+        with self.assertRaises(AutomationError) as caught:prepare(plain)
+        self.assertEqual(caught.exception.code,'INVALID_TOPICS')
+
+    def test_cover_must_be_an_existing_image(self):
+        missing=self.root/'missing.png'
+        args=parser_for_cli().parse_args(['post','--video',str(self.video),'--title','这是示例视频标题','--description','正文','--cover',str(missing)])
+        with self.assertRaises(AutomationError) as caught:prepare(args)
+        self.assertEqual(caught.exception.code,'INVALID_COVER')
+        image=self.root/'cover.jpg';image.write_bytes(b'jpg')
+        args=parser_for_cli().parse_args(['post','--video',str(self.video),'--title','这是示例视频标题','--description','正文 #历史','--cover',str(image),'--state-dir',str(self.root)])
+        self.assertTrue(prepare(args).data['config']['cover'].endswith('cover.jpg'))
+        self.assertEqual(prepare(args).data['config']['topics'],['历史'])
+
+    def test_cover_dialog_is_allowed_only_while_the_editor_is_open(self):
+        state=MemoryState({'cover_open':True,'config':{}})
+        w=WeChatWorkflow(None,state)
+        w.guard({'dialogs':['裁剪封面图']})
+        state.data['cover_open']=False
+        with self.assertRaises(AutomationError) as caught:w.guard({'dialogs':['裁剪封面图']})
+        self.assertEqual(caught.exception.code,'DIALOG_REQUIRES_ATTENTION')
+        state.data['cover_open']=True
+        with self.assertRaises(AutomationError):w.guard({'dialogs':['请验证身份']})
+
+    def test_topic_check_waits_until_the_editor_tags_exist(self):
+        state=MemoryState({'config':{'topics':['历史','明朝'],'description':'正文 #历史 #明朝','step_timeout':1,'poll_interval':.01}})
+        w=WeChatWorkflow(None,state);w.mutate=lambda *a,**k:None
+        reads=[
+            {'topics':['#历史']},
+            {'topics':['#历史'],'actions':{'description':{'target':'.input-editor'}}},
+            {'topics':['#历史','#明朝']},
+            {'topics':['#历史','#明朝'],'description':'正文 #历史 #明朝'},
+        ]
+        with patch.object(w,'probe',side_effect=reads):w.link_topics()
+        self.assertEqual(state.data['topics_linked'],['#历史','#明朝'])
+
+    def test_topic_link_types_a_space_then_removes_it(self):
+        state=MemoryState({'config':{'topics':['历史'],'description':'正文 #历史','step_timeout':1,'poll_interval':.01}})
+        w=WeChatWorkflow(None,state);calls=[]
+        w.mutate=lambda *a,**k:calls.append((a,k))
+        reads=[
+            {'topics':[]},
+            {'topics':[],'actions':{'description':{'target':'.input-editor'}}},
+            {'topics':['#历史']},
+            {'topics':['#历史'],'description':'正文 #历史'},
+        ]
+        with patch.object(w,'probe',side_effect=reads):w.link_topics()
+        self.assertEqual([c[0][1] for c in calls],['click','press','insert_text','press'])
+        self.assertEqual(calls[2][1]['value'],' ')
+        self.assertEqual(state.data['topics_linked'],['#历史'])
 
     def test_plan_duplicate_episode_rejected(self):
         path=self.root/'plan.json';r={'episode':1,'platforms':{},'video':'x','sha256':'x','title':'t','description':'d','hashtags':''}

@@ -1,4 +1,7 @@
-"""WeChat Channels CLI: list works, upload, save drafts, and publish now or on schedule."""
+"""WeChat Channels CLI: list works, upload, save drafts, and publish now or on schedule.
+
+Modified on 2026-12-12: cover cards and topic-tag checks.
+"""
 import argparse
 import contextlib
 from datetime import datetime
@@ -23,6 +26,86 @@ LIST_URL=SITE+'/platform/post/list'
 CREATE_URL=SITE+'/platform/post/create'
 STATE_DIR=Path(os.environ.get('XDG_STATE_HOME',str(Path.home()/'.local/state')))/'browser-agent/wechat-channels'
 PROBE=load_probe(Path(__file__).with_name('probe.js'))
+
+
+TOPIC_RE=re.compile(r'#([^\s#@,，.。<]+)')
+# 打开的封面弹窗里，把那个隐藏的图片文件框标出来。
+COVER_INPUT_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  d.querySelectorAll('[data-ba-cover-input]').forEach(e=>e.removeAttribute('data-ba-cover-input'));
+  const dialog=[...d.querySelectorAll('.weui-desktop-dialog')].find(e=>e.getBoundingClientRect().height>100&&/上传封面|编辑个人主页|编辑分享卡片|编辑封面/.test(e.innerText||''));
+  const input=dialog&&dialog.querySelector('.single-cover-uploader-wrap input[type="file"]');
+  if(!input) return false;
+  input.setAttribute('data-ba-cover-input','1');
+  return true;
+})()'''
+COVER_DONE_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  const dialog=[...d.querySelectorAll('.weui-desktop-dialog')].find(e=>e.getBoundingClientRect().height>100&&/上传封面|编辑个人主页|编辑分享卡片|编辑封面/.test(e.innerText||''));
+  return !!(dialog&&dialog.querySelector('.finish-wrap'));
+})()'''
+COVER_OK_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  d.querySelectorAll('[data-ba-cover-ok]').forEach(e=>e.removeAttribute('data-ba-cover-ok'));
+  const dialog=[...d.querySelectorAll('.weui-desktop-dialog')].find(e=>e.getBoundingClientRect().height>100&&/编辑个人主页|编辑分享卡片|编辑封面/.test(e.innerText||''));
+  const btn=dialog&&[...dialog.querySelectorAll('button')].find(b=>(b.innerText||'').trim()==='确认'&&b.getBoundingClientRect().height>10);
+  if(!btn) return false;
+  btn.setAttribute('data-ba-cover-ok','1');
+  return true;
+})()'''
+COVER_CROP_OK_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  d.querySelectorAll('[data-ba-crop-ok]').forEach(e=>e.removeAttribute('data-ba-crop-ok'));
+  const dialog=[...d.querySelectorAll('.weui-desktop-dialog')].find(e=>e.getBoundingClientRect().height>100&&(e.innerText||'').includes('裁剪封面图'));
+  const btn=dialog&&[...dialog.querySelectorAll('button')].find(b=>(b.innerText||'').trim()==='确定'&&b.getBoundingClientRect().height>10);
+  if(!btn) return false;
+  btn.setAttribute('data-ba-crop-ok','1');
+  return true;
+})()'''
+REUSE_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  if(!(d.body.innerText||'').includes('使用此素材作为封面')) return false;
+  d.querySelectorAll('[data-ba-reuse]').forEach(e=>e.removeAttribute('data-ba-reuse'));
+  const btn=[...d.querySelectorAll('button')].find(b=>(b.innerText||'').trim()==='使用素材'&&b.getBoundingClientRect().height>10);
+  if(!btn) return false;
+  btn.setAttribute('data-ba-reuse','1');
+  return true;
+})()'''
+COVER_CARDS_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  const shown=e=>{const r=e.getBoundingClientRect();return r.width>20&&r.height>20;};
+  return [...d.querySelectorAll('.vertical-cover-wrap, .horizon-cover-wrap')].filter(shown).map(e=>e.classList.contains('vertical-cover-wrap')?'.vertical-cover-wrap':'.horizon-cover-wrap');
+})()'''
+COVER_DIALOG_JS=r'''(() => {
+  const d=document.querySelector('iframe[name="content"]')?.contentDocument||document;
+  return [...d.querySelectorAll('.weui-desktop-dialog')].some(e=>e.getBoundingClientRect().height>100&&/编辑个人主页|编辑分享卡片|编辑封面|裁剪封面图/.test(e.innerText||''));
+})()'''
+
+
+def topic_names(text):
+    """从描述里取出 #话题。视频号用空格、逗号、句号截断一个话题。"""
+    return TOPIC_RE.findall(text or '')
+
+
+def parse_topics(value, description):
+    """--topics 必须和描述里的 #话题是同一组。不传时就用描述里的话题。"""
+    found=topic_names(description)
+    if not value:
+        return found
+    wanted=[t.strip().lstrip('#') for t in re.split(r'[,，\s]+', value) if t.strip().lstrip('#')]
+    if not wanted or len(wanted)>10 or len(set(wanted))!=len(wanted) or any(not 1<=len(t)<=19 for t in wanted) or set(wanted)!=set(found):
+        raise AutomationError('INVALID_TOPICS','Topics must be exactly the #tags in the description: at most 10, each 1–19 characters, with no duplicates',exit_code=2)
+    return found
+
+
+def cover_path(value):
+    """封面必须是本地已有的 PNG 或 JPEG。不传封面时跳过上传。"""
+    if not value:
+        return None
+    path=Path(value).expanduser().resolve()
+    if not path.is_file() or path.suffix.lower() not in {'.png','.jpg','.jpeg'}:
+        raise AutomationError('INVALID_COVER',f'Cover must be an existing PNG/JPEG file: {value}',exit_code=2)
+    return str(path)
 
 
 def short_title(value):
@@ -73,11 +156,16 @@ class WeChatWorkflow(PageWorkflow):
         if p.get('challenge'):raise AutomationError('VERIFICATION_REQUIRED','WeChat Channels requires manual security verification',exit_code=3)
         if p.get('host') and p['host']!='channels.weixin.qq.com':raise AutomationError('UNEXPECTED_ORIGIN','Page left WeChat Channels Assistant',exit_code=3)
         if p.get('rejected'):raise AutomationError('SITE_REJECTED','；'.join(p['alerts']),exit_code=6)
-        if p.get('dialogs') and not (self.state.data.get('submit_intent') and p.get('actions',{}).get('directPost')):
+        if p.get('dialogs') and not (self.state.data.get('submit_intent') and p.get('actions',{}).get('directPost')) and not self.cover_dialog(p):
             raise AutomationError('DIALOG_REQUIRES_ATTENTION','；'.join(p['dialogs']),exit_code=4)
 
+    def cover_dialog(self, p):
+        """更换封面期间，只放行内容里带「封面」的对话框。"""
+        dialogs=p.get('dialogs') or []
+        return bool(self.state.data.get('cover_open')) and bool(dialogs) and all(any(word in d for word in ('封面','编辑个人主页','编辑分享')) for d in dialogs)
+
     def attach(self):
-        return self.ensure_tab(platform='wechat_channels',required_actions={'upload_files','fill','press','click','set_tab_policy'},min_revision=10)
+        return self.ensure_tab(platform='wechat_channels',required_actions={'upload_files','fill','insert_text','press','click','set_tab_policy'},min_revision=10)
 
     def open(self,url,predicate):
         self.navigate(url)
@@ -138,6 +226,101 @@ class WeChatWorkflow(PageWorkflow):
         self.mutate('blur_time','click',target=p['actions']['title']['target'])
         self.poll(lambda p:p.get('scheduleChecked') and p.get('scheduleValue')==display_time(wanted),self.config['step_timeout'],'SCHEDULE_MISMATCH','Page schedule differs from the requested time',stable_for=1)
 
+    def wait_js(self, expression, timeout, code, message):
+        """轮询一段只读脚本，直到它返回真。超时就停，不重复点击。"""
+        deadline=self.clock()+timeout
+        while self.clock()<deadline:
+            if self.client.evaluate(self.tab_id, expression):
+                return
+            self.sleep(self.config['poll_interval'])
+        raise AutomationError(code, message, exit_code=5)
+
+    def seen(self, predicate, timeout):
+        """在限定时间内看条件是否出现。没出现不算失败。"""
+        deadline=self.clock()+timeout
+        while self.clock()<deadline:
+            try:
+                if predicate(self.probe()):
+                    return True
+            except AutomationError as error:
+                if error.code!='PAGE_NOT_READY':
+                    raise
+            self.sleep(self.config['poll_interval'])
+        return False
+
+    def link_topics(self):
+        """发表前核对描述里的每个 #话题都成了话题标签。没自动变成标签时，在文末补一个空格触发，再删掉这个空格。"""
+        topics=self.config.get('topics') or []
+        if not topics:
+            return
+        wanted=['#'+t for t in topics]
+        def ready(p):
+            return sorted(set(p.get('topics') or []))==sorted(set(wanted))
+        if self.state.data.get('topics_linked') and ready(self.probe()):
+            return
+        self.phase('topics','Check linked topics: '+' '.join(wanted))
+        if not ready(self.probe()):
+            target=self.probe()['actions']['description']['target']
+            self.mutate('topic_focus','click',target=target)
+            self.mutate('topic_end','press',target=target,key='End')
+            self.mutate('topic_space','insert_text',target=target,value=' ')
+            self.poll(ready,self.config['step_timeout'],'TOPIC_NOT_LINKED','A #topic in the description was not turned into a topic tag; submission stopped')
+            self.mutate('topic_unspace','press',target=target,key='Backspace')
+            self.poll(lambda p:ready(p) and same_text(p.get('description'),self.config['description']),self.config['step_timeout'],'TOPIC_NOT_LINKED','Topic tags did not stay after the trigger space was removed')
+        else:
+            self.poll(ready,self.config['step_timeout'],'TOPIC_NOT_LINKED','A #topic in the description was not turned into a topic tag; submission stopped')
+        self.state.save(topics_linked=wanted)
+
+    def cropping(self, p):
+        return any('裁剪封面图' in d for d in (p.get('dialogs') or []))
+
+    def open_cover_card(self, selector):
+        """点封面卡片。若页面问要不要沿用已上传的图，选「使用素材」再进入编辑。"""
+        self.mutate('cover_open_'+selector, 'click', target=selector)
+        deadline=self.clock()+self.config['step_timeout']
+        while self.clock()<deadline:
+            if self.client.evaluate(self.tab_id, COVER_DIALOG_JS):
+                return
+            if self.client.evaluate(self.tab_id, REUSE_JS):
+                self.mutate('cover_reuse_'+selector, 'click', target='[data-ba-reuse="1"]')
+            self.sleep(self.config['poll_interval'])
+        raise AutomationError('COVER_UNAVAILABLE', 'Cover editor did not open', exit_code=5)
+
+    def upload_open_cover(self, path, tag):
+        """在已打开的封面弹窗里上传图片，有裁剪就确认，最后点确认。"""
+        self.wait_js(COVER_INPUT_JS, self.config['step_timeout'], 'COVER_UNAVAILABLE', 'Cannot find the cover file input')
+        self.mutate('cover_upload_'+tag, 'upload_files', target='[data-ba-cover-input="1"]', files=[path])
+        self.wait_js(COVER_DONE_JS, self.config['step_timeout'], 'COVER_UNAVAILABLE', 'Cover image was not accepted')
+        if self.seen(self.cropping, 4):
+            for _ in range(4):
+                self.wait_js(COVER_CROP_OK_JS, self.config['step_timeout'], 'COVER_CROP_UNAVAILABLE', 'Crop confirm button missing')
+                self.mutate('cover_crop_'+tag, 'click', target='[data-ba-crop-ok="1"]')
+                if not self.seen(self.cropping, 3):
+                    break
+            else:
+                raise AutomationError('COVER_CROP_UNAVAILABLE', 'Cover still asks for another crop', exit_code=6)
+        self.wait_js(COVER_OK_JS, self.config['step_timeout'], 'COVER_UNCONFIRMED', 'Cover confirm button missing')
+        self.mutate('cover_confirm_'+tag, 'click', target='[data-ba-cover-ok="1"]')
+        self.poll(lambda p: not self.cover_dialog(p), self.config['step_timeout'], 'COVER_UNCONFIRMED', 'Cover dialog did not close')
+
+    def set_cover(self):
+        """视频就绪后，给页面上出现的每张封面卡片上传同一张图。"""
+        path=self.config.get('cover')
+        if not path or self.state.data.get('covers_set'):
+            self.state.save(cover_open=False)
+            return
+        self.phase('cover', 'Upload the custom cover')
+        self.poll(lambda p: bool(self.client.evaluate(self.tab_id, COVER_CARDS_JS)), self.config['step_timeout'],
+                  'COVER_UNAVAILABLE', 'Cover cards did not appear after the video was ready')
+        cards=self.client.evaluate(self.tab_id, COVER_CARDS_JS) or []
+        if not cards:
+            raise AutomationError('COVER_UNAVAILABLE', 'No cover card is visible', exit_code=5)
+        self.state.save(cover_open=True)
+        for selector in cards:
+            self.open_cover_card(selector)
+            self.upload_open_cover(path, 'vertical' if 'vertical' in selector else 'horizontal')
+        self.state.save(covers_set=True, cover_open=False)
+
     def verify_result(self):
         mode=self.config['mode']
         if mode=='draft':
@@ -194,6 +377,8 @@ class WeChatWorkflow(PageWorkflow):
             if not same_text(p.get(key),self.config[key]):self.mutate('fill_'+key,'fill',target=p['actions'][key]['target'],value=self.config[key])
         self.mutate('blur_description','press',target=self.probe()['actions']['description']['target'],key='Tab')
         self.poll(self.fields_match,self.config['step_timeout'],'TEXT_MISMATCH','Input text was not applied correctly',stable_for=1)
+        self.link_topics()
+        self.set_cover()
         self.set_schedule()
         if self.config['mode']=='upload':
             self.state.save(status='completed',phase='editor_ready',result_url=CREATE_URL);return
@@ -240,6 +425,8 @@ def parser_for_cli():
         t=q.add_mutually_exclusive_group();t.add_argument('--title',help='Short title of 6–16 characters');t.add_argument('--title-file',help='UTF-8 short-title file')
         t=q.add_mutually_exclusive_group();t.add_argument('--description','--caption',help='Video description; at most 2000 characters');t.add_argument('--description-file','--caption-file',help='UTF-8 video description file')
         q.add_argument('--account',help='Expected WeChat channel name')
+        q.add_argument('--cover',help='PNG/JPEG cover. After the video is ready, upload it through 更换封面 and confirm the crop')
+        q.add_argument('--topics',help='Must match the #tags in the description. Each must become a topic tag before submission')
         q.add_argument('--allow-duplicate',action='store_true')
         q.add_argument('--upload-timeout',type=positive,default=1800)
         q.add_argument('--state-dir',type=Path,default=STATE_DIR);q.add_argument('--state-file',type=Path)
@@ -262,12 +449,15 @@ def prepare(args):
     if Path(args.video).suffix.lower() not in {'.mp4','.mov','.m4v'}:raise AutomationError('INVALID_VIDEO','Use MP4/H.264',exit_code=2)
     video=fingerprint(args.video,quiet=True,code='INVALID_VIDEO')
     if video['size']>20*1024**3:raise AutomationError('INVALID_VIDEO','Video exceeds 20 GiB',exit_code=2)
+    topics=parse_topics(getattr(args,'topics',None),description)
+    cover=cover_path(getattr(args,'cover',None))
     scheduled=schedule_time(getattr(args,'schedule_at',None))
     job_id=uuid.uuid4().hex;directory=args.state_dir.expanduser().resolve();path=args.state_file.expanduser().resolve() if args.state_file else directory/job_id/'state.json'
     if path.exists():raise AutomationError('STATE_EXISTS','State file exists; use resume',exit_code=2)
     config={'mode':args.command,'title':title,'description':description,'video':video,'account':args.account,
             'schedule_at':scheduled.isoformat() if scheduled else None,'allow_duplicate':args.allow_duplicate,
-            'upload_timeout':args.upload_timeout,'step_timeout':args.step_timeout,'poll_interval':args.poll_interval,'state_dir':str(directory)}
+            'upload_timeout':args.upload_timeout,'step_timeout':args.step_timeout,'poll_interval':args.poll_interval,'state_dir':str(directory),
+            'cover':cover,'topics':topics}
     return TaskState(path,{'schema_version':1,'platform':'wechat_channels','job_id':job_id,'phase':'prepared','status':'prepared','created_at':time.time(),'config':config,'api_url':args.api_url or BASE})
 
 

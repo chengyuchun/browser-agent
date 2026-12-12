@@ -1,5 +1,7 @@
 # YouTube upload CLI
 
+Modified on 2026-12-12: scheduled publishing, tags, and thumbnail upload during the publish wizard.
+
 `cli/youtube` uploads and publishes videos through YouTube Studio's own web UI, driven by the Browser Agent Proxy (Go) → Chrome extension → your normal Chrome. No YouTube Data API key is needed.
 
 Requirements:
@@ -45,7 +47,9 @@ python3 -m cli.youtube upload \
 
 - `--audience` (`made-for-kids` / `not-made-for-kids`) is required for `publish`; choose it truthfully for the content.
 - `--channel-id` is optional but recommended for accounts with several channels; without it the current Studio channel is used and recorded.
-- `--visibility` is `public` (default for `publish`), `unlisted` or `private`. Scheduled publishing is not supported.
+- `--visibility` is `public` (default for `publish`), `unlisted` or `private`.
+- `--schedule-at` with `--mode publish` keeps the video private until that time, then YouTube makes it public. Use an ISO time with a timezone, for example `2026-12-09T15:00:00-05:00`.
+- `--tags` is a comma-separated tag list, at most 500 characters in total.
 
 A direct video-file URL is downloaded into the job directory first:
 

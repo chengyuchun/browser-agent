@@ -1,4 +1,7 @@
-"""Offline safety/recovery tests. Real browser fixture: youtube_smoke.py."""
+"""Offline safety/recovery tests. Real browser fixture: youtube_smoke.py.
+
+Modified on 2026-12-12: wizard thumbnail capability check.
+"""
 import contextlib
 import io
 import json
@@ -75,7 +78,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_lost_tab_without_id_never_reuploads(self):
         self.state.save(upload_intent=True,tab_id=123)
-        w=self.workflow();w.client.capabilities.return_value={'implementationRevision':7,'actions':['upload_files','fill','click','snapshot','set_tab_policy']}
+        w=self.workflow();w.client.capabilities.return_value={'implementationRevision':7,'actions':['upload_files','fill','insert_text','click','snapshot','set_tab_policy']}
         w.client.tab.side_effect=APIError(404,'TAB_NOT_FOUND','gone')
         self.assert_code('UPLOAD_OUTCOME_UNKNOWN',lambda:w.attach(True))
         w.client.create_tab.assert_not_called()

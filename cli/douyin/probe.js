@@ -1,4 +1,5 @@
 (() => {
+  // Modified on 2026-12-12: cover and topic controls.
   // CSS-module semantic prefixes, never their build-dependent hash suffixes.
   const cls = prefix => `[class^="${prefix}-"], [class*=" ${prefix}-"]`;
   const one = selector => {
@@ -57,15 +58,16 @@
   }
   const scheduleInput=one('input[format="yyyy-MM-dd HH:mm"]');
   const scheduleOption=[...document.querySelectorAll('input[type="checkbox"]')].find(e=>visible(e)&&clean((e.closest('label')||e.parentElement).innerText)==='定时发布');
-  const contentItems=[...document.querySelectorAll('div[class]')].filter(e=>[...e.classList].some(c=>/^video-card-[A-Za-z0-9_]+$/.test(c)) && e.querySelector('[class^="info-title-text-"]'))
-    .filter(e=>!e.parentElement.closest('[class^="video-card-"]')).map(e=>({text:clean(e.querySelector('[class^="info-title-text-"]')?.innerText),body:clean(e.innerText)}));
+  const contentItems=[...document.querySelectorAll("[class]")].filter(e=>[...e.classList].some(c=>/^video-card-[A-Za-z0-9_]+$/.test(c)) && e.querySelector('[class^="info-title-text-"], [class*="creator-work-card__title-"]'))
+    .filter(e=>!e.parentElement.closest('[class^="video-card-"]')).map(e=>({text:clean(e.querySelector('[class^="info-title-text-"], [class*="creator-work-card__title-"]')?.innerText),body:clean(e.innerText)}));
   return {url:location.href,host:location.hostname,path:location.pathname,account,
     loggedIn:!!document.querySelector('#header-avatar'),
     loginRequired:/\/passport|\/login/.test(location.pathname)||(!document.querySelector('#header-avatar') && /扫码登录|验证码登录|请先登录|手机号登录|Sign in|Log in/i.test(text))||(!document.querySelector('#header-avatar')&&
       !!first(document,['input[type="password"]','input[autocomplete="tel"]','[class*="login-panel"]','[class*="login-container"]'])),
     challenge:!!first(document,['iframe[src*="captcha"]','[id*="captcha_container"]','[class*="captcha_verify_container"]']),
     title:title?.value, description:editor?plain(editor.innerText):null,editor:!!editor,
-    uploaded:!!editor&&!!previewVideo&&!progress,
+    // the phone preview may show the cover instead of the video (after covers are set): 重新上传 also means done
+    uploaded:!!editor&&!progress&&(!!previewVideo||[...document.querySelectorAll('div,span')].some(e=>e.children.length===0&&e.innerText?.trim()==='重新上传'&&visible(e))),
     progress:clean(progress?.innerText),alerts,dialog:dialog?clean(dialog.innerText):null,
     rejected:alerts.some(s=>/失败|错误|不支持|异常|failed|error/i.test(s)),
     draftAvailable:!!continueDraft,drafts,posts,visibilityActions,

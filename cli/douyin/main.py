@@ -1,4 +1,7 @@
-"""Upload, save drafts, or publish videos through Douyin Creator Center in Chrome."""
+"""Upload, save drafts, or publish videos through Douyin Creator Center in Chrome.
+
+Modified on 2026-12-12: cover upload and linked topics.
+"""
 import argparse
 import base64
 import contextlib
@@ -63,6 +66,32 @@ def load_state(path):
     return TaskState.load(path, platform='douyin', validate=validate_state)
 
 
+def cover_path(value):
+    if not value:
+        return None
+    path = Path(value).expanduser().resolve()
+    if not path.is_file() or path.suffix.lower() not in {'.png', '.jpg', '.jpeg'}:
+        raise AutomationError('INVALID_COVER', f'Cover must be an existing PNG/JPEG file: {value}', exit_code=2)
+    return str(path)
+
+
+def parse_topics(value):
+    if not value:
+        return []
+    topics = [t.strip().lstrip('#') for t in re.split(r'[,，\s]+', value) if t.strip().lstrip('#')]
+    if len(topics) > 5:
+        raise AutomationError('INVALID_TOPICS', 'Douyin allows at most 5 topics', exit_code=2)
+    return topics
+
+
+def strip_topics(text, topics):
+    # Linked topics render inside the editor as '#name' blocks padded with zero-width / non-breaking spaces.
+    text = (text or '').replace('\u200b', '').replace('\xa0', ' ')
+    for t in topics:
+        text = text.replace('#' + t, '')
+    return text.replace('\r\n', '\n').rstrip(' \n')
+
+
 def prepare(args):
     title = read_text(args.title, args.title_file, Path(args.video).stem).strip()
     description = read_text(args.description, args.description_file).replace('\r\n', '\n').rstrip('\n')
@@ -91,7 +120,10 @@ def prepare(args):
                                       'schedule_at': scheduled.isoformat() if scheduled else None,
                                       'reuse_draft': args.reuse_draft, 'allow_duplicate': args.allow_duplicate,
                                       'upload_timeout': args.upload_timeout, 'step_timeout': args.step_timeout,
-                                      'poll_interval': args.poll_interval, 'state_dir': str(root)}})
+                                      'poll_interval': args.poll_interval, 'state_dir': str(root),
+                                      'cover_vertical': cover_path(getattr(args, 'cover_vertical', None)),
+                                      'cover_horizontal': cover_path(getattr(args, 'cover_horizontal', None)),
+                                      'topics': parse_topics(getattr(args, 'topics', None))}})
 
 
 class DouyinWorkflow(PageWorkflow):
@@ -125,8 +157,9 @@ class DouyinWorkflow(PageWorkflow):
 
     def owned_draft(self, p):
         video = self.config['video']
-        matches = [d for d in p.get('drafts', []) if d.get('file', {}).get('name') == Path(video['path']).name
-                   and d['file'].get('size') == video['size']
+        # --reuse-draft: the same bytes (size + mtime) count even if the browser kept another file name
+        matches = [d for d in p.get('drafts', []) if (d.get('file', {}).get('name') == Path(video['path']).name or self.config.get('reuse_draft'))
+                   and d.get('file', {}).get('size') == video['size']
                    and d['file'].get('lastModified') == video['mtime_ns'] // 1000000]
         vid = self.state.data.get('video_id')
         if vid:
@@ -134,7 +167,8 @@ class DouyinWorkflow(PageWorkflow):
         return matches[0] if len(matches) == 1 else None
 
     def verify_fields(self, p):
-        if not same_text(p.get('title'), self.config['title']) or not same_text(p.get('description'), self.config['description']):
+        topics = self.config.get('topics') or []
+        if not same_text(p.get('title'), self.config['title']) or strip_topics(p.get('description'), topics) != strip_topics(self.config['description'], topics):
             raise AutomationError('TEXT_MISMATCH', 'Page title or description differs from input; submission stopped', exit_code=6,
                                   details={'actual_title': p.get('title'), 'actual_description': p.get('description')})
         privacy = p.get('visibilityActions', {}).get(VISIBILITY[self.config['visibility']])
@@ -164,6 +198,92 @@ class DouyinWorkflow(PageWorkflow):
                             and (p.get('visibilityActions', {}).get(VISIBILITY[self.config['visibility']]) or {}).get('checked'),
                             self.config['step_timeout'], 'FORM_NOT_SETTLED', 'Editor values have not settled; submission stopped', stable_for=1)
         self.verify_fields(settled)
+
+    TOPIC_MENTIONS_JS = "[...document.querySelectorAll('[data-slate-editor=\"true\"] [data-mention]')].map(e=>e.innerText.trim())"
+
+    def wait_js(self, expression, timeout, code, message):
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
+            value = self.client.evaluate(self.tab_id, expression)
+            if value:
+                return value
+            self.sleep(self.config['poll_interval'])
+        raise AutomationError(code, message, exit_code=5)
+
+    def set_topics(self):
+        topics = self.config.get('topics') or []
+        if not topics:
+            return
+        self.phase('topics', 'Add linked topics from the suggestion list: ' + ' '.join('#' + t for t in topics))
+        # fill_fields blurred the editor; without a caret the site's "#添加话题" inserts at the very start.
+        mac = 'Mac' in (self.client.evaluate(self.tab_id, 'navigator.platform') or '')
+        self.mutate('topic_caret_end', 'press', target='[data-slate-editor="true"]', key='Meta+ArrowDown' if mac else 'Control+End')
+        # 2026-12-09 (owner): topics go on their own line below the description, not glued to its last sentence.
+        # Only on the first pass (a resume that already has some linked topics keeps the caret where they are).
+        if self.config.get('description', '').strip() and not (self.client.evaluate(self.tab_id, self.TOPIC_MENTIONS_JS) or []):
+            self.mutate('topic_newline', 'press', target='[data-slate-editor="true"]', key='Enter')
+        for t in topics:
+            if '#' + t in (self.client.evaluate(self.tab_id, self.TOPIC_MENTIONS_JS) or []):
+                continue
+            self.mutate('topic_open_' + t, 'click', target={'text': '#添加话题', 'exact': True})
+            self.mutate('topic_type_' + t, 'insert_text', target='[data-slate-editor="true"]', value=t, position='caret')
+            # Exact suggestion row (class tag-*), never a longer topic such as '#name后'.
+            mark = ("(()=>{const box=document.querySelector('[class^=\"mention-suggest-item-container-\"]');if(!box)return false;"
+                    "const rows=[...box.querySelectorAll('[class^=\"tag-\"],[class*=\" tag-\"]')].filter(e=>{const l=(e.innerText||'').split('\\n').map(s=>s.trim()).filter(Boolean);return l[0]===" + json.dumps('#' + t) + "});"
+                    "document.querySelectorAll('[data-ba-topic]').forEach(e=>e.removeAttribute('data-ba-topic'));"
+                    "if(rows.length<1)return false;rows[0].setAttribute('data-ba-topic','1');return true})()")
+            self.wait_js(mark, self.config['step_timeout'], 'TOPIC_NOT_FOUND',
+                         f'#{t} is not an existing Douyin topic (no exact match in the suggestion list); choose another topic')
+            self.mutate('topic_pick_' + t, 'click', target='[data-ba-topic="1"]')
+            self.wait_js(f"({self.TOPIC_MENTIONS_JS}).includes({json.dumps('#' + t)})", self.config['step_timeout'],
+                         'TOPIC_NOT_LINKED', f'#{t} was not turned into a linked topic')
+        linked = self.client.evaluate(self.tab_id, self.TOPIC_MENTIONS_JS) or []
+        if sorted(set(linked)) != sorted('#' + t for t in topics):
+            raise AutomationError('TOPIC_MISMATCH', f'Linked topics differ from the request: {linked}', exit_code=6)
+        self.state.save(topics_linked=linked)
+
+    def set_covers(self):
+        """Each cover separately: click its tile, make sure the dialog edits that ratio (preview label), upload, 完成.
+        Douyin shows two dialog variants (tabbed 竖/横 on a fresh upload, single-ratio when covers exist); both work."""
+        covers = [(k, self.config.get('cover_' + k)) for k in ('vertical', 'horizontal') if self.config.get('cover_' + k)]
+        if not covers:
+            return
+        self.phase('cover', 'Upload covers: ' + ', '.join(k for k, _ in covers))
+        modal = '.dy-creator-content-modal-body'
+        label = {'vertical': ('竖封面3:4', '竖封面预览', '设置竖封面'), 'horizontal': ('横封面4:3', '横封面预览', '设置横封面')}
+        for kind, path in covers:
+            tile_tip, preview, tab = label[kind]
+            open_js = ("(()=>{document.querySelectorAll('[data-ba-cover]').forEach(e=>e.removeAttribute('data-ba-cover'));"
+                       "const box=[...document.querySelectorAll('[class*=controlContainer-]')]"
+                       ".find(e=>e.innerText.trim()===" + json.dumps(tile_tip) + ");const tile=box&&[...box.parentElement.querySelectorAll('[class*=cover-]')].find(e=>/(^| )cover-/.test(e.className));"
+                       "if(!tile)return false;tile.setAttribute('data-ba-cover','1');return true})()")
+            self.wait_js(open_js, self.config['step_timeout'], 'COVER_UNAVAILABLE', f'Cannot find the {kind} cover tile')
+            self.mutate('cover_open_' + kind, 'click', target='[data-ba-cover="1"]')
+            self.wait_js(f"!!document.querySelector('{modal}')", self.config['step_timeout'], 'COVER_DIALOG_TIMEOUT', 'Cover dialog did not open')
+            in_kind = f"(document.querySelector('{modal}')||{{}}).innerText?.includes({json.dumps(preview)})"
+            if not self.client.evaluate(self.tab_id, in_kind):
+                # tabbed variant opened on the other ratio: click the tab header (not the footer button)
+                self.mutate('cover_tab_' + kind, 'click', target={'text': tab, 'exact': True, 'selector': ':not(button)'})
+            self.wait_js(in_kind, self.config['step_timeout'], 'COVER_DIALOG_MISMATCH', f'Cover dialog is not editing the {kind} cover')
+            pick = ("(()=>{const f=[...document.querySelectorAll('" + modal + " input[type=file].semi-upload-hidden-input')]"
+                    ".filter(e=>/点击上传文件或拖拽/.test(e.parentElement.innerText));document.querySelectorAll('[data-ba-cover-input]').forEach(e=>e.removeAttribute('data-ba-cover-input'));"
+                    "if(f.length!==1)return false;f[0].setAttribute('data-ba-cover-input','1');return true})()")
+            self.wait_js(pick, self.config['step_timeout'], 'COVER_UNAVAILABLE', f'Cannot find the {kind} cover upload input')
+            self.mutate('cover_upload_' + kind, 'upload_files', target='[data-ba-cover-input="1"]', files=[path])
+            self.sleep(3)
+            self.mutate('cover_done_' + kind, 'click', target={'selector': 'button', 'text': '完成', 'exact': True})
+            # Some accounts get a promo "设置横封面获更多流量" after 完成 on the vertical cover: answer 暂不设置
+            # (keeps the vertical cover, closes the dialog); the horizontal cover is set through its own tile next.
+            promo = "document.body.innerText.includes('设置横封面获更多流量')"
+            self.wait_js(f"!document.querySelector('{modal}') || {promo}", max(self.config['step_timeout'], 60), 'COVER_SAVE_TIMEOUT',
+                         f'Cover dialog did not close after 完成 ({kind}); inspect the retained tab')
+            if self.client.evaluate(self.tab_id, promo):
+                self.mutate('cover_promo_skip_' + kind, 'click', target={'selector': 'button', 'text': '暂不设置', 'exact': True})
+            self.wait_js(f"!document.querySelector('{modal}')", max(self.config['step_timeout'], 60), 'COVER_SAVE_TIMEOUT',
+                         f'Cover dialog did not close after 完成 ({kind}); inspect the retained tab')
+        if self.client.evaluate(self.tab_id, "document.body.innerText.includes('横/竖双封面缺失')"):
+            raise AutomationError('COVER_MISSING', 'Douyin still reports a missing vertical/horizontal cover', exit_code=6)
+        self.state.save(covers_set=[k for k, _ in covers])
 
     def verify_saved_draft(self):
         self.phase('verify_draft', 'Reload the upload page and verify persisted draft video and text')
@@ -203,7 +323,7 @@ class DouyinWorkflow(PageWorkflow):
             if (p.get('listEnd') and (search or total is None or len(observed)>=total)) or (not search and isinstance(total,int) and len(observed)>=total):
                 complete = True;break
             if len(observed)>before:deadline=self.clock()+self.config['step_timeout']
-            scroll_list(self.client,self.tab_id,'[class^="info-title-text-"]')
+            scroll_list(self.client,self.tab_id,'[class^="info-title-text-"], [class*="creator-work-card__title-"]')
             self.sleep(self.config['poll_interval'])
         return listing_result(self.state.data['account'],seen.values(),complete=complete,limit=limit,total=total)
 
@@ -371,6 +491,9 @@ class DouyinWorkflow(PageWorkflow):
         if d:
             self.state.save(video_id=d['vid'])
         self.fill_fields()
+        if not self.state.data.get('covers_set'):
+            self.set_covers()
+        self.set_topics()
         mode = self.config['mode']
         if mode == 'upload':
             self.state.save(status='completed', phase='editor_ready', result_url=p['url'],
@@ -407,6 +530,9 @@ def parser_for_cli():
         desc.add_argument('--description', '--caption', help='Description of at most 1000 characters; may include hashtag text')
         desc.add_argument('--description-file', '--caption-file', help='UTF-8 description file; preserves newlines')
         q.add_argument('--visibility', choices=VISIBILITY, default='public', help='Visibility: public, friends, or private; default: public')
+        q.add_argument('--cover-vertical', help='Vertical cover image (3:4, PNG/JPEG)')
+        q.add_argument('--cover-horizontal', help='Horizontal cover image (4:3, PNG/JPEG)')
+        q.add_argument('--topics', help='Up to 5 existing topics, comma separated, without # (picked from the suggestion list so they are links)')
         q.add_argument('--account', help='Expected Douyin ID as displayed on the profile; stop on mismatch')
         q.add_argument('--reuse-draft', action='store_true', help='Reuse an existing draft matching the video filename, size, and modification time')
         q.add_argument('--allow-duplicate', action='store_true', help='Skip local file SHA-256 and account duplicate checks')

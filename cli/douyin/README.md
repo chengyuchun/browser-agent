@@ -1,5 +1,7 @@
 # Douyin (China) CLI
 
+Modified on 2026-12-12: vertical and horizontal covers, and linked topics chosen from the suggestion list.
+
 Control the signed-in account at `creator.douyin.com` through Browser Agent Proxy and the Chrome extension. Requires Python 3.9+ for scheduling, the standard library, and extension **2.1.6 / implementationRevision ≥ 10**. The default API is `http://127.0.0.1:12345`. Reload updated extension files in `chrome://extensions`.
 
 Run from the repository root:
@@ -21,6 +23,8 @@ python -m cli.douyin post --video /path/to/video.mp4 --title 'Example video' --d
 | `--description TEXT` / `--description-file PATH` | Mutually exclusive; at most 1000 characters. UTF-8 files preserve newlines. Aliases: `--caption` / `--caption-file`. |
 | `--visibility public\|friends\|private` | Checked again before submission; default: public. |
 | `--account ID` | Expected profile Douyin ID; stop on mismatch. |
+| `--cover-vertical PATH` / `--cover-horizontal PATH` | Optional PNG/JPEG covers. The vertical cover is 3:4 and the horizontal cover is 4:3. |
+| `--topics TEXT` | Up to 5 existing topics, comma separated, without `#`. Each one is picked from Douyin's suggestion list so it becomes a link. |
 | `--reuse-draft` | Explicitly reuse a draft only when filename, size, and modification time match. Applies the requested metadata and visibility. |
 | `--allow-duplicate` | Bypass the local file SHA-256/account duplicate check. |
 | `--upload-timeout SECONDS` | Positive finite timeout; default: 1800. |
